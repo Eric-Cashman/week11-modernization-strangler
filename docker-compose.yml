@@ -1,0 +1,43 @@
+services:
+  legacy_service:
+    build: ./legacy
+    container_name: legacy_service
+    restart: "no"          # stays stopped after `docker stop`, so the fault test is honest
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  modern_service:
+    build: ./modern
+    container_name: modern_service
+    restart: "no"
+    environment:
+      LEGACY_URL: http://legacy_service:3000
+      DATA_FILE: /data/store.json
+    volumes:
+      - modern_data:/data  # the modern service's own store, separate from legacy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3100/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+    # Deliberately NO depends_on legacy_service: modern must start and run without it.
+
+  gateway:
+    image: nginx:1.27-alpine
+    container_name: gateway
+    ports:
+      - "8080:80"          # the single public port
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./gateway/dashboard:/usr/share/nginx/html:ro
+    depends_on:
+      legacy_service:
+        condition: service_healthy
+      modern_service:
+        condition: service_healthy
+
+volumes:
+  modern_data:

@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strangler Fig Migration Dashboard</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #fff; --text: #1c2430; --muted: #66707d; --line: #e1e5ea;
+    --legacy: #b45309; --legacy-bg: #fef3c7;
+    --modern: #047857; --modern-bg: #d1fae5;
+    --fail: #b91c1c; --fail-bg: #fee2e2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12161c; --card: #1b212a; --text: #e8ecf1; --muted: #98a2b0; --line: #2c3541;
+      --legacy: #fbbf24; --legacy-bg: #3a2c0a;
+      --modern: #34d399; --modern-bg: #0b3326;
+      --fail: #f87171; --fail-bg: #3b1414;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.3rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 16px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  button { font: inherit; padding: 8px 14px; border: 1px solid var(--line); background: var(--card);
+           color: var(--text); border-radius: 8px; cursor: pointer; }
+  button.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .card h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 6px; }
+  .path { font-family: ui-monospace, monospace; font-size: .85rem; word-break: break-all; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .8rem; font-weight: 600; }
+  .legacy { background: var(--legacy-bg); color: var(--legacy); }
+  .modern { background: var(--modern-bg); color: var(--modern); }
+  .fail   { background: var(--fail-bg);   color: var(--fail); }
+  .big { font-size: 1.6rem; font-weight: 700; margin: 6px 0 2px; }
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { font-size: .75rem; text-transform: uppercase; color: var(--muted); }
+  .row-legacy { border-left: 4px solid var(--legacy); }
+  .row-modern { border-left: 4px solid var(--modern); }
+  .row-fail   { border-left: 4px solid var(--fail); }
+  @media (max-width: 600px) { main { padding: 10px; } .big { font-size: 1.3rem; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Strangler Fig Migration Dashboard</h1>
+  <p class="sub">Every request below goes to one origin: <strong id="origin"></strong> (the gateway). The badge shows who actually answered.</p>
+
+  <div class="bar">
+    <button class="primary" id="run">Run all requests</button>
+    <button id="poll">Auto-poll: off</button>
+    <button id="clear">Clear log</button>
+  </div>
+
+  <div class="grid" id="cards"></div>
+
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Time</th><th>Request</th><th>Status</th><th>Served by</th><th>Latency</th></tr></thead>
+      <tbody id="log"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+(function () {
+  'use strict';
+  var ENDPOINTS = [
+    { label: 'Users (not migrated)',     path: '/api/users' },
+    { label: 'Orders (migrated)',        path: '/api/orders' },
+    { label: 'Orders via legacy (rollback path)', path: '/api/legacy/orders' }
+  ];
+  var stats = {};
+  var timer = null;
+
+  document.getElementById('origin').textContent = location.host;
+
+  function kind(servedBy, ok) {
+    if (!ok) return 'fail';
+    if (servedBy === 'modern-microservice') return 'modern';
+    if (servedBy === 'legacy-monolith') return 'legacy';
+    return 'fail';
+  }
+  function labelFor(k, servedBy, status) {
+    if (k === 'modern') return 'Modernized Microservice';
+    if (k === 'legacy') return 'Legacy Monolith';
+    return status === 502 ? 'Gateway 502 (upstream down)' : (servedBy || 'Unknown');
+  }
+
+  function renderCards() {
+    var box = document.getElementById('cards');
+    box.innerHTML = '';
+    ENDPOINTS.forEach(function (e) {
+      var s = stats[e.path];
+      var card = document.createElement('div');
+      card.className = 'card';
+      var h = document.createElement('h2'); h.textContent = e.label;
+      var p = document.createElement('div'); p.className = 'path'; p.textContent = 'GET ' + e.path;
+      var big = document.createElement('div'); big.className = 'big';
+      var badge = document.createElement('span');
+      var meta = document.createElement('div'); meta.className = 'path';
+      if (s) {
+        badge.className = 'badge ' + s.kind;
+        badge.textContent = labelFor(s.kind, s.servedBy, s.status);
+        big.textContent = s.ms + ' ms';
+        meta.textContent = 'HTTP ' + s.status;
+      } else {
+        badge.className = 'badge'; badge.textContent = 'no data yet'; big.textContent = '-';
+      }
+      card.appendChild(h); card.appendChild(p); card.appendChild(big); card.appendChild(badge); card.appendChild(meta);
+      box.appendChild(card);
+    });
+  }
+
+  function logRow(path, status, k, servedBy, ms) {
+    var tr = document.createElement('tr');
+    tr.className = 'row-' + k;
+    var cells = [
+      new Date().toLocaleTimeString(),
+      path,
+      status === 0 ? 'network error' : String(status),
+      null,
+      ms + ' ms'
+    ];
+    cells.forEach(function (c, i) {
+      var td = document.createElement('td');
+      if (i === 3) {
+        var b = document.createElement('span');
+        b.className = 'badge ' + k;
+        b.textContent = labelFor(k, servedBy, status);
+        td.appendChild(b);
+      } else { td.textContent = c; }
+      tr.appendChild(td);
+    });
+    var log = document.getElementById('log');
+    log.insertBefore(tr, log.firstChild);
+    while (log.children.length > 60) log.removeChild(log.lastChild);
+  }
+
+  function hit(e) {
+    var t0 = performance.now();
+    return fetch(e.path, { cache: 'no-store' })
+      .then(function (r) {
+        var ms = Math.round(performance.now() - t0);
+        var servedBy = r.headers.get('X-Served-By');
+        var k = kind(servedBy, r.ok);
+        stats[e.path] = { status: r.status, servedBy: servedBy, ms: ms, kind: k };
+        logRow(e.path, r.status, k, servedBy, ms);
+        return r.text(); // drain the body; we only need headers + timing
+      })
+      .catch(function () {
+        var ms = Math.round(performance.now() - t0);
+        stats[e.path] = { status: 0, servedBy: null, ms: ms, kind: 'fail' };
+        logRow(e.path, 0, 'fail', null, ms);
+      });
+  }
+
+  function runAll() {
+    return Promise.all(ENDPOINTS.map(hit)).then(renderCards);
+  }
+
+  document.getElementById('run').addEventListener('click', runAll);
+  document.getElementById('clear').addEventListener('click', function () {
+    document.getElementById('log').innerHTML = '';
+  });
+  document.getElementById('poll').addEventListener('click', function (ev) {
+    if (timer) { clearInterval(timer); timer = null; ev.target.textContent = 'Auto-poll: off'; }
+    else { runAll(); timer = setInterval(runAll, 3000); ev.target.textContent = 'Auto-poll: every 3s'; }
+  });
+
+  renderCards();
+  runAll();
+})();
+</script>
+</body>
+</html>
